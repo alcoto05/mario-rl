@@ -1,0 +1,6 @@
+stable-baselines3
+gymnasium
+pyboy
+opencv-python-headless
+numpy
+tensorboard

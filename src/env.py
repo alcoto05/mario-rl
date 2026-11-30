@@ -27,13 +27,12 @@ class MarioEnv(gym.Env):
             [WindowEvent.PRESS_BUTTON_A],
             [WindowEvent.PASS]
         ]
-        self.release_actions = [
-            [WindowEvent.RELEASE_ARROW_RIGHT],
-            [WindowEvent.RELEASE_ARROW_RIGHT, WindowEvent.RELEASE_BUTTON_A],
-            [WindowEvent.RELEASE_ARROW_LEFT],
-            [WindowEvent.RELEASE_BUTTON_A],
-            [WindowEvent.PASS]
-        ]
+        self.release_map = {
+            WindowEvent.PRESS_ARROW_RIGHT: WindowEvent.RELEASE_ARROW_RIGHT,
+            WindowEvent.PRESS_ARROW_LEFT: WindowEvent.RELEASE_ARROW_LEFT,
+            WindowEvent.PRESS_BUTTON_A: WindowEvent.RELEASE_BUTTON_A,
+        }
+        self.held_presses = set()
         
         self.action_space = spaces.Discrete(len(self.actions))
         
@@ -43,45 +42,59 @@ class MarioEnv(gym.Env):
         self.frame_skip = 4
         self.previous_x = 0
 
+        self.current_step = 0
+        self.max_steps = 2000
+
+        self.time_since_progress = 0
+
+    def _release_all(self):
+        """Release any currently held buttons."""
+        for event in self.held_presses:
+            self.pyboy.send_input(self.release_map[event])
+        self.held_presses.clear()
+
     def step(self, action):
-        """Applies an action, advances the emulator, and returns the new state."""
-        # 1. Apply chosen action
-        for event in self.actions[action]:
+        """Apply one macro action and return the Gymnasium transition."""
+        desired = {e for e in self.actions[action] if e != WindowEvent.PASS}
+        for event in self.held_presses - desired:
+            self.pyboy.send_input(self.release_map[event])
+        for event in desired - self.held_presses:
             self.pyboy.send_input(event)
-            
-        # 2. Advance emulator (Frame Skipping)
+        self.held_presses = desired
+
         for _ in range(self.frame_skip):
             self.pyboy.tick()
 
-        # 3. Release buttons
-        for event in self.release_actions[action]:
-            self.pyboy.send_input(event)
-            
-        # 4. Get new observation and calculate reward
-        obs = self._get_obs()
         current_x = self.memory.mario_x
-        
-        # Reward base por avanzar
-        reward = current_x - self.previous_x
-        self.previous_x = current_x
-        
-        # PENALIZACIÓN POR INACTIVIDAD: Si Mario no avanza hacia la derecha, pierde puntos
-        if reward <= 0:
-            reward -= 0.5
-            
-        # Check termination conditions (Mario dies)
-        terminated = self.memory.is_dead
-        truncated = False
-        
-        if terminated:
-            reward -= 15.0  # Reducimos un poco el miedo a la muerte
 
-        return obs, float(reward), terminated, truncated, {}
+        # Reward actual movement each step; the max-x reward let the agent
+        # avoid penalties by revisiting a previously reached position.
+        progress = current_x - self.previous_x
+        reward = float(np.clip(progress, -5, 5)) * 0.1
+        if progress > 0:
+            self.time_since_progress = 0
+        else:
+            self.time_since_progress += 1
+
+        self.previous_x = current_x
+
+        terminated = self.memory.is_dead
+        if self.time_since_progress >= 80:
+            terminated = True
+        if terminated:
+            reward -= 10.0
+
+        self.current_step += 1
+        truncated = self.current_step >= self.max_steps
+        return self._get_obs(), reward, terminated, truncated, {"x": current_x}
 
     def reset(self, seed=None, options=None):
         """Restores the initial state of the level."""
         super().reset(seed=seed)
-        
+        self._release_all()
+        self.current_step = 0
+
+        self.time_since_progress = 0
         # Load the initial state at level 1-1
         with open(self.state_path, "rb") as f:
             self.pyboy.load_state(f)
